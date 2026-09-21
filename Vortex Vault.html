@@ -1861,7 +1861,11 @@
     .vv22Select{
       min-width:130px;padding:8px 10px;border-radius:10px;border:1px solid rgba(255,255,255,.08);
       background:rgba(2,5,10,.62);color:#edf3ff;outline:none;
+      transition:border-color .28s ease,background .28s ease,box-shadow .28s ease,transform .28s cubic-bezier(.16,1,.3,1);
     }
+    .vv22Select:hover{border-color:rgba(112,181,255,.20);background:rgba(5,9,17,.74)}
+    .vv22Select:focus{border-color:rgba(112,181,255,.42);box-shadow:0 0 0 3px rgba(112,181,255,.08)}
+    .vvTimeoutSelect{min-width:150px}
     .vvHealthBadge{display:inline-flex;align-items:center;gap:7px;padding:7px 9px;border-radius:10px;
       border:1px solid rgba(52,216,163,.16);background:rgba(52,216,163,.055);color:#a9e8d3;font-size:11px}
     .vvHealthBadge.warn{border-color:rgba(255,204,102,.18);background:rgba(255,204,102,.06);color:#ffe0a0}
@@ -2578,6 +2582,15 @@
   const PRIVACY_SHIELD_KDF_ITER = 350000;
   const PRIVACY_SHIELD_MIN_GRACE_MS = 120 * 1000;
   const PRIVACY_SHIELD_MAX_GRACE_MS = 10 * 60 * 1000;
+  const PRIVACY_SHIELD_DEFAULT_LOCK_MS = 5 * 60 * 1000;
+  const PRIVACY_SHIELD_LOCK_OPTIONS_MS = Object.freeze([
+    5 * 1000,
+    30 * 1000,
+    60 * 1000,
+    3 * 60 * 1000,
+    5 * 60 * 1000,
+    10 * 60 * 1000
+  ]);
   const PRIVACY_SHIELD_ACTIVITY_SAMPLE_MS = 4 * 1000;
   const PRIVACY_SHIELD_MIN_LEN = 8;
   const SHARE_KDF_ITER = 250000;
@@ -2761,6 +2774,12 @@
       locked: false,
       guardKey: null,
       config: null,
+      // The timeout passphrase is never a cold-start vault password. After a
+      // successful master unlock, the raw vault key is wrapped into a RAM-only
+      // session envelope. The envelope disappears on reload/logout.
+      sessionVaultEnvelope: null,
+      bootstrapKey: null,
+      bootstrapVaultEnvelope: null,
       hiddenAt: 0,
       hiddenAtPerf: 0,
       timer: null,
@@ -2994,6 +3013,32 @@
     }
   }
 
+  async function importAesGcm256Key(rawBytes){
+    const raw=rawBytes instanceof Uint8Array?rawBytes:new Uint8Array(rawBytes||0);
+    if(raw.byteLength!==32) throw new Error("AES-256 key material is invalid");
+    return crypto.subtle.importKey(
+      "raw",
+      raw,
+      {name:"AES-GCM",length:256},
+      false,
+      ["encrypt","decrypt"]
+    );
+  }
+
+  // Used only at a real master unlock/create/rekey boundary. The returned raw
+  // bytes must be wrapped into the RAM-only Privacy Shield session envelope and
+  // then zeroed by the caller.
+  async function deriveKeyMaterialPBKDF2(password,saltU8,iter){
+    const raw=await deriveBitsPBKDF2(password,saltU8,iter);
+    try{
+      const key=await importAesGcm256Key(raw);
+      return {key,raw};
+    }catch(e){
+      try{raw.fill(0)}catch{}
+      throw e;
+    }
+  }
+
   async function sha256Bytes(...parts){
     const total = parts.reduce((n,p)=>n + (p ? p.byteLength : 0), 0);
     const joined = new Uint8Array(total);
@@ -3064,24 +3109,33 @@
     }
   }
 
-  async function cascadeFinalizeKey(chainBytes, vaultId, cascadeCount){
-    const enc = new TextEncoder();
-    const raw = await hmacSha256Bytes(
+  async function cascadeFinalizeRawKeyBytes(chainBytes,vaultId,cascadeCount){
+    const enc=new TextEncoder();
+    return hmacSha256Bytes(
       chainBytes,
       enc.encode("VortexVault/v3/final-aes-gcm-key\0"),
       vaultId,
       u32beBytes(cascadeCount)
     );
+  }
+
+  async function cascadeFinalizeKeyMaterial(chainBytes,vaultId,cascadeCount){
+    const raw=await cascadeFinalizeRawKeyBytes(chainBytes,vaultId,cascadeCount);
     try{
-      return await crypto.subtle.importKey(
-        "raw",
-        raw,
-        { name:"AES-GCM", length:256 },
-        false,
-        ["encrypt","decrypt"]
-      );
-    } finally {
-      try { raw.fill(0); } catch {}
+      const key=await importAesGcm256Key(raw);
+      return {key,raw};
+    }catch(e){
+      try{raw.fill(0)}catch{}
+      throw e;
+    }
+  }
+
+  async function cascadeFinalizeKey(chainBytes, vaultId, cascadeCount){
+    const material=await cascadeFinalizeKeyMaterial(chainBytes,vaultId,cascadeCount);
+    try{
+      return material.key;
+    }finally{
+      try{material.raw.fill(0)}catch{}
     }
   }
 
@@ -4539,6 +4593,39 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
     return cfg;
   }
 
+  function privacyShieldNormalizeLockTimeoutMs(value){
+    const n=Number(value);
+    return PRIVACY_SHIELD_LOCK_OPTIONS_MS.includes(n)
+      ? n
+      : PRIVACY_SHIELD_DEFAULT_LOCK_MS;
+  }
+
+  function privacyShieldLockTimeoutMs(cfg=null){
+    const source=cfg || privacyShieldConfig() || state.privacyShield.config;
+    return privacyShieldNormalizeLockTimeoutMs(source?.lockTimeoutMs);
+  }
+
+  function privacyShieldLockTimeoutLabel(ms){
+    const n=privacyShieldNormalizeLockTimeoutMs(ms);
+    if(n<60*1000) return `${Math.round(n/1000)} seconds`;
+    const minutes=Math.round(n/(60*1000));
+    return `${minutes} ${minutes===1?"minute":"minutes"}`;
+  }
+
+  function privacyShieldSetLockTimeoutMs(value){
+    if(!state.unlocked) throw new Error("Unlock a vault before changing Privacy Shield settings");
+    const lockTimeoutMs=privacyShieldNormalizeLockTimeoutMs(value);
+    const meta=getMeta();
+    const current=meta && meta.privacyShield && typeof meta.privacyShield==="object"
+      ? meta.privacyShield
+      : {v:1,enabled:false,offered:true};
+    const next={...current,lockTimeoutMs};
+    meta.privacyShield=next;
+    state.privacyShield.config={...next};
+    markDirty();
+    return lockTimeoutMs;
+  }
+
   function privacyShieldShow(mode){
     const curtain = ensurePrivacyShieldUi();
     curtain.dataset.mode = mode;
@@ -4575,7 +4662,7 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
       go.textContent = legacyConfig ? "Upgrade & activate" : "Activate & repair";
     }else{
       title.textContent = mode==="configure" ? "Configure Privacy Shield" : "Set up Privacy Shield";
-      sub.textContent = "Optional: use a separate, easier-to-remember passphrase for quick unlock. The screen blacks out immediately when Vortex Vault is backgrounded; the encrypted in-memory lock then adapts automatically from about 30 seconds up to 10 minutes based on this vault's observed activity and return patterns.";
+      sub.textContent = `Optional: use a separate, easier-to-remember passphrase for quick unlock. The screen blacks out immediately when Vortex Vault is backgrounded; the encrypted in-memory lock seals the session after ${privacyShieldLockTimeoutLabel(privacyShieldLockTimeoutMs())}. You can change this timeout anytime in Settings.`;
       pw.placeholder = "New Privacy Shield passphrase";
       pw2.style.display = "";
       later.style.display = "";
@@ -4637,6 +4724,171 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
     }
   }
 
+  function privacyShieldCurrentVaultBinding(){
+    if(state.mode!=="v2") return null;
+    const formatVersion=Number(state.v2.formatVersion||V2_VERSION);
+    let bindingBytes=null;
+    if(formatVersion===V3_VERSION && state.v2.vaultId instanceof Uint8Array){
+      bindingBytes=state.v2.vaultId;
+    }else if(state.v2.kdfSalt instanceof Uint8Array){
+      bindingBytes=state.v2.kdfSalt;
+    }
+    if(!bindingBytes || bindingBytes.byteLength!==16){
+      throw new Error("Vault session binding is unavailable");
+    }
+    return {formatVersion,binding:bytesToB64(bindingBytes)};
+  }
+
+  function privacyShieldSessionEnvelopeLabel(env){
+    return `session-vault-key/v1/${Number(env?.formatVersion||0)}/${String(env?.binding||"")}/${String(env?.sessionId||"")}`;
+  }
+
+  function privacyShieldNewSessionEnvelopeMeta(){
+    const bound=privacyShieldCurrentVaultBinding();
+    if(!bound) throw new Error("Vault session binding is unavailable");
+    return {
+      v:1,
+      sessionId:bytesToB64(crypto.getRandomValues(new Uint8Array(16))),
+      formatVersion:bound.formatVersion,
+      binding:bound.binding
+    };
+  }
+
+  function privacyShieldValidateSessionEnvelope(env){
+    if(!env || env.v!==1 || !env.sessionId || !env.binding) throw new Error("Privacy Shield session key is unavailable");
+    const current=privacyShieldCurrentVaultBinding();
+    if(!current || Number(env.formatVersion)!==current.formatVersion || env.binding!==current.binding){
+      throw new Error("Privacy Shield session key does not belong to this vault session");
+    }
+    if(!(env.iv instanceof Uint8Array) || env.iv.byteLength!==12 ||
+       !(env.cipher instanceof Uint8Array) || env.cipher.byteLength!==48){
+      throw new Error("Privacy Shield session key is corrupted");
+    }
+  }
+
+  async function privacyShieldCreateVaultKeyEnvelope(wrapperKey,rawVaultKey){
+    if(!wrapperKey) throw new Error("Privacy Shield wrapper key is unavailable");
+    const raw=rawVaultKey instanceof Uint8Array?rawVaultKey:new Uint8Array(rawVaultKey||0);
+    if(raw.byteLength!==32) throw new Error("Vault session key material is invalid");
+    const meta=privacyShieldNewSessionEnvelopeMeta();
+    const wrapped=await privacyShieldEncryptWrappedRaw(
+      wrapperKey,
+      raw,
+      privacyShieldSessionEnvelopeLabel(meta)
+    );
+    return {...meta,iv:wrapped.iv,cipher:wrapped.cipher};
+  }
+
+  async function privacyShieldDecryptVaultKeyEnvelope(wrapperKey,env){
+    if(!wrapperKey) throw new Error("Privacy Shield wrapper key is unavailable");
+    privacyShieldValidateSessionEnvelope(env);
+    return privacyShieldDecryptWrappedRaw(
+      wrapperKey,
+      env.iv,
+      env.cipher,
+      privacyShieldSessionEnvelopeLabel(env)
+    );
+  }
+
+  // Before Privacy Shield has been configured/activated, keep only an encrypted
+  // copy of the master-derived vault key plus a non-extractable ephemeral wrapper.
+  // This lets the user enable Shield later in the same unlocked session without
+  // retaining raw vault-key bytes or asking for the master passphrase again.
+  async function privacyShieldCreateBootstrapEnvelope(rawVaultKey){
+    if(state.mode!=="v2") return;
+    const bootstrapRaw=crypto.getRandomValues(new Uint8Array(32));
+    try{
+      const bootstrapKey=await importAesGcm256Key(bootstrapRaw);
+      const envelope=await privacyShieldCreateVaultKeyEnvelope(bootstrapKey,rawVaultKey);
+      state.privacyShield.bootstrapKey=bootstrapKey;
+      state.privacyShield.bootstrapVaultEnvelope=envelope;
+      state.privacyShield.sessionVaultEnvelope=null;
+    }finally{
+      try{bootstrapRaw.fill(0)}catch{}
+    }
+  }
+
+  async function privacyShieldPromoteBootstrapEnvelope(guardKey){
+    if(state.mode!=="v2") return;
+    if(state.privacyShield.sessionVaultEnvelope){
+      state.privacyShield.bootstrapKey=null;
+      state.privacyShield.bootstrapVaultEnvelope=null;
+      return;
+    }
+    const bootstrapKey=state.privacyShield.bootstrapKey;
+    const bootstrapEnvelope=state.privacyShield.bootstrapVaultEnvelope;
+    if(!bootstrapKey || !bootstrapEnvelope) throw new Error("Master-authorized session key is unavailable");
+    let raw;
+    try{
+      raw=await privacyShieldDecryptVaultKeyEnvelope(bootstrapKey,bootstrapEnvelope);
+      state.privacyShield.sessionVaultEnvelope=await privacyShieldCreateVaultKeyEnvelope(guardKey,raw);
+      state.privacyShield.bootstrapKey=null;
+      state.privacyShield.bootstrapVaultEnvelope=null;
+    }finally{
+      try{if(raw)raw.fill(0)}catch{}
+    }
+  }
+
+  async function privacyShieldRewrapSessionEnvelope(oldGuardKey,newGuardKey){
+    if(state.mode!=="v2") return;
+    if(state.privacyShield.bootstrapKey && state.privacyShield.bootstrapVaultEnvelope){
+      await privacyShieldPromoteBootstrapEnvelope(newGuardKey);
+      return;
+    }
+    const current=state.privacyShield.sessionVaultEnvelope;
+    if(!current || !oldGuardKey) throw new Error("Master-authorized session key is unavailable");
+    let raw;
+    try{
+      raw=await privacyShieldDecryptVaultKeyEnvelope(oldGuardKey,current);
+      state.privacyShield.sessionVaultEnvelope=await privacyShieldCreateVaultKeyEnvelope(newGuardKey,raw);
+    }finally{
+      try{if(raw)raw.fill(0)}catch{}
+    }
+  }
+
+  async function privacyShieldDemoteSessionEnvelopeToBootstrap(guardKey){
+    if(state.mode!=="v2") return;
+    if(state.privacyShield.bootstrapKey && state.privacyShield.bootstrapVaultEnvelope) return;
+    const current=state.privacyShield.sessionVaultEnvelope;
+    if(!current || !guardKey) throw new Error("Master-authorized session key is unavailable");
+    let raw;
+    try{
+      raw=await privacyShieldDecryptVaultKeyEnvelope(guardKey,current);
+      await privacyShieldCreateBootstrapEnvelope(raw);
+    }finally{
+      try{if(raw)raw.fill(0)}catch{}
+    }
+  }
+
+  async function privacyShieldRestoreVaultKeyFromSession(guardKey){
+    if(state.mode!=="v2") return null;
+    const current=state.privacyShield.sessionVaultEnvelope;
+    if(!current) throw new Error("Privacy Shield session key is unavailable");
+    let raw;
+    try{
+      raw=await privacyShieldDecryptVaultKeyEnvelope(guardKey,current);
+      const key=await importAesGcm256Key(raw);
+      const envelope=await privacyShieldCreateVaultKeyEnvelope(guardKey,raw);
+      return {key,envelope};
+    }finally{
+      try{if(raw)raw.fill(0)}catch{}
+    }
+  }
+
+  async function privacyShieldRefreshVaultKeySession(rawVaultKey){
+    if(state.mode!=="v2") return;
+    if(state.privacyShield.active && state.privacyShield.guardKey){
+      state.privacyShield.sessionVaultEnvelope=await privacyShieldCreateVaultKeyEnvelope(
+        state.privacyShield.guardKey,
+        rawVaultKey
+      );
+      state.privacyShield.bootstrapKey=null;
+      state.privacyShield.bootstrapVaultEnvelope=null;
+      return;
+    }
+    await privacyShieldCreateBootstrapEnvelope(rawVaultKey);
+  }
+
   function privacyShieldDecodeV2Wrap(cfg,prefix){
     const ivName=`${prefix}Iv`, cipherName=`${prefix}Cipher`;
     let iv,cipher;
@@ -4668,6 +4920,7 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
       return {
         cfg:{
           v:1,enabled:true,offered:true,
+          lockTimeoutMs:privacyShieldLockTimeoutMs(),
           iter:PRIVACY_SHIELD_KDF_ITER,
           salt:bytesToB64(salt),
           checkIv:bytesToB64(iv),
@@ -4686,6 +4939,7 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
       return {
         cfg:{
           v:2,enabled:true,offered:true,
+          lockTimeoutMs:privacyShieldLockTimeoutMs(),
           iter:PRIVACY_SHIELD_KDF_ITER,
           salt:bytesToB64(salt),
           passIv:bytesToB64(passWrap.iv),
@@ -4803,7 +5057,11 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
       if(mode==="setup" || mode==="configure"){
         if(pw.length<PRIVACY_SHIELD_MIN_LEN) throw new Error(`Use at least ${PRIVACY_SHIELD_MIN_LEN} characters`);
         if(pw!==pw2) throw new Error("Passphrases do not match");
+        const oldGuardKey=state.privacyShield.guardKey;
         const made=await privacyShieldMakeConfig(pw);
+        if(state.mode==="v2"){
+          await privacyShieldRewrapSessionEnvelope(oldGuardKey,made.key);
+        }
         getMeta().privacyShield=made.cfg;
         state.privacyShield.config={...made.cfg};
         state.privacyShield.guardKey=made.key;
@@ -4824,6 +5082,7 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
         if(cfg?.v===1 && state.mode==="v2" && state.v2.key){
           await privacyShieldDeriveAndVerify(pw,cfg);
           const made=await privacyShieldMakeConfig(pw);
+          await privacyShieldRewrapSessionEnvelope(state.privacyShield.guardKey,made.key);
           getMeta().privacyShield=made.cfg;
           state.privacyShield.config={...made.cfg};
           state.privacyShield.guardKey=made.key;
@@ -4846,6 +5105,7 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
               vaultIv:bytesToB64(wrap.iv),
               vaultCipher:bytesToB64(wrap.cipher)
             };
+            await privacyShieldRewrapSessionEnvelope(state.privacyShield.guardKey,key);
             getMeta().privacyShield=repaired;
             state.privacyShield.config={...repaired};
             state.privacyShield.guardKey=key;
@@ -4862,6 +5122,9 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
           toast("Privacy Shield repaired · automatic activation restored");
         }else{
           const key=await privacyShieldDeriveAndVerify(pw,cfg);
+          if(state.mode==="v2"){
+            await privacyShieldRewrapSessionEnvelope(state.privacyShield.guardKey,key);
+          }
           state.privacyShield.config={...cfg};
           state.privacyShield.guardKey=key;
           state.privacyShield.active=true;
@@ -4885,11 +5148,25 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
     }
   }
 
-  function privacyShieldDismissPrompt(){
+  async function privacyShieldDismissPrompt(){
     const curtain=ensurePrivacyShieldUi();
     const mode=curtain.dataset.mode;
+    try{
+      if(mode==="configure" && state.mode==="v2" && state.privacyShield.active && state.privacyShield.guardKey){
+        await privacyShieldDemoteSessionEnvelopeToBootstrap(state.privacyShield.guardKey);
+      }
+    }catch(e){
+      const err=document.getElementById("vvPrivacyError");
+      if(err) err.textContent=e.message||"Privacy Shield session state could not be preserved.";
+      return;
+    }
     if(mode==="setup"){
-      getMeta().privacyShield={v:1,enabled:false,offered:true};
+      getMeta().privacyShield={
+        v:1,
+        enabled:false,
+        offered:true,
+        lockTimeoutMs:privacyShieldLockTimeoutMs()
+      };
       markDirty();
     }
     state.privacyShield.active=false;
@@ -5179,6 +5456,14 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
     if(!state.unlocked || !state.privacyShield.active || state.privacyShield.locked || state.privacyShield.busy) return;
     const key=state.privacyShield.guardKey;
     if(!key) return;
+    if(state.mode==="v2"){
+      try{
+        privacyShieldValidateSessionEnvelope(state.privacyShield.sessionVaultEnvelope);
+      }catch(e){
+        console.error("Privacy Shield refused to lock because the master-authorized session key envelope is unavailable or stale",e);
+        return;
+      }
+    }
     state.privacyShield.busy=true;
     try{
       await encryptPendingTextRecordsNow();
@@ -5202,11 +5487,24 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
       finally{try{plain.fill(0)}catch{}}
 
       state.privacyShield.snapshot={iv,cipher};
+
+      // This is the cryptographic lock boundary. For V2/V3, the live vault key is
+      // deliberately discarded; only its AES-GCM-wrapped RAM-only session envelope
+      // survives. The timeout phrase can recover it only inside this master-authorized
+      // browser session.
+      if(state.mode==="v2"){
+        state.v2.key=null;
+        state.v2.index=null;
+        state.privacyShield.bootstrapKey=null;
+        state.privacyShield.bootstrapVaultEnvelope=null;
+      }else if(state.mode==="v1"){
+        state.v1Vault=null;
+        state.password=null;
+      }
+
       state.privacyShield.guardKey=null;
       state.privacyShield.locked=true;
       state.privacyShield.adaptive=null;
-      if(state.mode==="v2") state.v2.index=null;
-      if(state.mode==="v1"){state.v1Vault=null;state.password=null}
       state.currentFolderId=null;
       state.selectedId=null;
       state.fileName=null;
@@ -5214,8 +5512,8 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
       if(document.visibilityState==="visible") privacyShieldShow("locked");
     }catch(e){
       console.error(e);
-      // If an in-memory lock cannot be completed, never pretend it was. Keep the
-      // blackout curtain up and retain the live key/state rather than destroy data.
+      // Do not claim the session is cryptographically locked unless every
+      // protected component was successfully sealed first.
       state.privacyShield.locked=false;
     }finally{
       state.privacyShield.busy=false;
@@ -5227,19 +5525,36 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
     const snap=state.privacyShield.snapshot;
     if(!snap) throw new Error("Protected session state is unavailable");
     const key=await privacyShieldDeriveAndVerify(passphrase,cfg);
+
     let plain;
     try{
       plain=await aesGcmDecrypt(key,snap.iv,snap.cipher);
     }catch{
       throw new Error("Privacy Shield state could not be decrypted");
     }
+
     let saved;
     try{
       saved=JSON.parse(new TextDecoder().decode(plain));
     }finally{try{plain.fill(0)}catch{}}
     if(!saved || saved.v!==1 || saved.mode!==state.mode) throw new Error("Protected session state is invalid");
 
-    if(state.mode==="v2") state.v2.index=normalizeV2Index(saved.index);
+    // Reconstruct the actual vault CryptoKey before any decrypted UI state is
+    // restored. This also rotates the RAM-only envelope (fresh IV + session id)
+    // for the next timeout cycle.
+    let restoredVault=null;
+    if(state.mode==="v2"){
+      restoredVault=await privacyShieldRestoreVaultKeyFromSession(key);
+      if(!restoredVault?.key || !restoredVault?.envelope){
+        throw new Error("Privacy Shield could not restore the vault session key");
+      }
+    }
+
+    if(state.mode==="v2"){
+      state.v2.key=restoredVault.key;
+      state.privacyShield.sessionVaultEnvelope=restoredVault.envelope;
+      state.v2.index=normalizeV2Index(saved.index);
+    }
     if(state.mode==="v1"){
       state.v1Vault=normalizeV1(saved.v1Vault);
       state.password=saved.legacyPassword||null;
@@ -5257,7 +5572,7 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
         lastInteractionSampleAt:0,
         departures:Math.max(0,Math.round(Number(saved.adaptive.departures||0))),
         returns:Math.max(0,Math.round(Number(saved.adaptive.returns||0))),
-        plannedTimeoutMs:privacyShieldAdaptiveClamp(saved.adaptive.plannedTimeoutMs||PRIVACY_SHIELD_MIN_GRACE_MS,PRIVACY_SHIELD_MIN_GRACE_MS,PRIVACY_SHIELD_MAX_GRACE_MS),
+        plannedTimeoutMs:privacyShieldLockTimeoutMs(state.privacyShield.config),
         profile:privacyShieldAdaptiveNormalize(saved.adaptive.profile)
       };
     }else{
@@ -5320,7 +5635,10 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
     const adaptive=privacyShieldAdaptiveEnsureSession();
     privacyShieldAdaptivePauseForeground(now);
     adaptive.departures++;
-    adaptive.plannedTimeoutMs=privacyShieldAdaptiveTimeoutMs(now);
+    // The actual lock boundary is user-controlled and deterministic. Adaptive
+    // activity statistics are retained only for backwards-compatible session
+    // history; they no longer alter when the cryptographic lock happens.
+    adaptive.plannedTimeoutMs=privacyShieldLockTimeoutMs(state.privacyShield.config);
     state.privacyShield.hiddenAt=now;
     try{state.privacyShield.hiddenAtPerf=performance.now()}catch{state.privacyShield.hiddenAtPerf=0}
     privacyShieldShow("grace");
@@ -5344,10 +5662,7 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
     const now=Date.now();
     const elapsed=privacyShieldHiddenElapsed(now);
     const adaptive=state.privacyShield.adaptive;
-    const planned=Math.max(
-      PRIVACY_SHIELD_MIN_GRACE_MS,
-      Number(adaptive?.plannedTimeoutMs||PRIVACY_SHIELD_MIN_GRACE_MS)
-    );
+    const planned=privacyShieldLockTimeoutMs(state.privacyShield.config);
     if(state.privacyShield.timer){clearTimeout(state.privacyShield.timer);state.privacyShield.timer=null}
 
     if(state.privacyShield.locked){
@@ -5374,7 +5689,7 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
     privacyShieldHide();
   }
 
-  function privacyShieldAfterVaultUnlocked(){
+  async function privacyShieldAfterVaultUnlocked(rawVaultKey=null){
     if(!state.unlocked) return;
     privacyShieldAdaptiveStartSession();
     if(state.resilience.recoveredFromCopy){
@@ -5391,50 +5706,80 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
     state.privacyShield.pendingReturnElapsed=0;
     state.privacyShield.guardKey=null;
     state.privacyShield.active=false;
+    state.privacyShield.sessionVaultEnvelope=null;
+    state.privacyShield.bootstrapKey=null;
+    state.privacyShield.bootstrapVaultEnvelope=null;
 
-    if(cfg && cfg.enabled===true && cfg.v===2 && state.mode==="v2" && state.v2.key){
-      // Persistent v2 Privacy Shield configs contain the same random Shield key
-      // wrapped twice: once by the quick-unlock phrase and once by the already-
-      // authenticated vault key. Recover the latter immediately so there is no
-      // per-session activation prompt and no post-unlock window where Shield is off.
-      privacyShieldRecoverFromVault(cfg,state.v2.key).then((key)=>{
+    try{
+      // A V2/V3 quick-unlock capability is created only after a genuine master
+      // unlock. It is RAM-only, so a reload/new browser/new device always requires
+      // the master password(s) first.
+      if(state.mode==="v2"){
+        if(!(rawVaultKey instanceof Uint8Array) || rawVaultKey.byteLength!==32){
+          throw new Error("Master-derived vault session key material is unavailable");
+        }
+        await privacyShieldCreateBootstrapEnvelope(rawVaultKey);
+      }
+
+      if(cfg && cfg.enabled===true && cfg.v===2 && state.mode==="v2" && state.v2.key){
+        try{
+          const key=await privacyShieldRecoverFromVault(cfg,state.v2.key);
+          const latest=privacyShieldConfig();
+          if(!latest || latest.enabled!==true || latest.v!==2 || latest.vaultCipher!==cfg.vaultCipher){
+            throw new Error("Privacy Shield configuration changed during activation");
+          }
+          await privacyShieldPromoteBootstrapEnvelope(key);
+          state.privacyShield.config={...latest};
+          state.privacyShield.guardKey=key;
+          state.privacyShield.active=true;
+          state.privacyShield.locked=false;
+          if(document.visibilityState==="visible") privacyShieldAdaptiveResumeForeground(Date.now());
+          privacyShieldHide();
+          if(window.VortexVaultUltra?.refreshActiveFeature) window.VortexVaultUltra.refreshActiveFeature();
+          if(document.visibilityState==="hidden") privacyShieldBeginBackground();
+          return;
+        }catch(e){
+          if(!state.unlocked) return;
+          console.error("Privacy Shield automatic activation failed",e);
+          setTimeout(()=>{if(state.unlocked)privacyShieldShow("activate")},80);
+          return;
+        }
+      }
+
+      setTimeout(()=>{
         if(!state.unlocked) return;
         const latest=privacyShieldConfig();
-        if(!latest || latest.enabled!==true || latest.v!==2 || latest.vaultCipher!==cfg.vaultCipher) return;
-        state.privacyShield.config={...latest};
-        state.privacyShield.guardKey=key;
-        state.privacyShield.active=true;
-        state.privacyShield.locked=false;
-        if(document.visibilityState==="visible") privacyShieldAdaptiveResumeForeground(Date.now());
-        privacyShieldHide();
-        if(window.VortexVaultUltra?.refreshActiveFeature) window.VortexVaultUltra.refreshActiveFeature();
-        if(document.visibilityState==="hidden") privacyShieldBeginBackground();
-      }).catch((e)=>{
-        if(!state.unlocked) return;
-        console.error("Privacy Shield automatic activation failed",e);
-        setTimeout(()=>{if(state.unlocked)privacyShieldShow("activate")},80);
-      });
-      return;
+        state.privacyShield.config=latest?{...latest}:null;
+        if(latest && latest.enabled===true){
+          // Configs made by the first 2.2 build need the existing Shield phrase
+          // exactly once so they can be upgraded to the persistent dual-wrap form.
+          privacyShieldShow("activate");
+        }else if(!latest || latest.offered!==true){
+          privacyShieldShow("setup");
+        }
+      },160);
+    }finally{
+      try{if(rawVaultKey instanceof Uint8Array) rawVaultKey.fill(0)}catch{}
     }
-
-    setTimeout(()=>{
-      if(!state.unlocked) return;
-      const latest=privacyShieldConfig();
-      state.privacyShield.config=latest?{...latest}:null;
-      if(latest && latest.enabled===true){
-        // Configs made by the first 2.2 build need the existing Shield phrase
-        // exactly once so they can be upgraded to the persistent dual-wrap form.
-        privacyShieldShow("activate");
-      }else if(!latest || latest.offered!==true){
-        privacyShieldShow("setup");
-      }
-    },160);
   }
 
-  function privacyShieldDisable(){
+  async function privacyShieldDisable(){
     if(!state.unlocked) return;
     if(!confirm("Disable Privacy Shield for this vault? The vault itself remains encrypted; only automatic background session locking will be disabled.")) return;
-    getMeta().privacyShield={v:1,enabled:false,offered:true};
+    try{
+      if(state.mode==="v2" && state.privacyShield.active && state.privacyShield.guardKey){
+        await privacyShieldDemoteSessionEnvelopeToBootstrap(state.privacyShield.guardKey);
+      }
+    }catch(e){
+      toast(e.message||"Privacy Shield could not be disabled safely",true);
+      return;
+    }
+    getMeta().privacyShield={
+      v:1,
+      enabled:false,
+      offered:true,
+      lockTimeoutMs:privacyShieldLockTimeoutMs()
+    };
     state.privacyShield.active=false;
     state.privacyShield.locked=false;
     state.privacyShield.guardKey=null;
@@ -5455,10 +5800,14 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
     configure:()=>privacyShieldShow("configure"),
     activate:()=>privacyShieldShow("activate"),
     disable:privacyShieldDisable,
+    timeoutMs:()=>privacyShieldLockTimeoutMs(),
+    setTimeoutMs:privacyShieldSetLockTimeoutMs,
+    timeoutLabel:privacyShieldLockTimeoutLabel,
     status:()=>({
       configured:!!privacyShieldConfig()?.enabled,
       active:!!state.privacyShield.active,
-      locked:!!state.privacyShield.locked
+      locked:!!state.privacyShield.locked,
+      timeoutMs:privacyShieldLockTimeoutMs()
     })
   };
 
@@ -6041,48 +6390,58 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
         throw new Error("Vault is truncated or corrupted");
       }
 
-      const key = await deriveKeyPBKDF2(password, hdr.kdfSalt, hdr.kdfIter);
+      const material=await deriveKeyMaterialPBKDF2(password,hdr.kdfSalt,hdr.kdfIter);
+      const key=material.key;
+      const rawVaultKey=material.raw;
 
-      const indexCipher = await readSlice(file, V2_HEADER_SIZE, hdr.indexLen);
-      let indexObj, openedFile=file, openedHdr=hdr;
       try{
-        indexObj = await v2DecryptIndex(key, hdr.indexIv, indexCipher);
-      } catch {
-        const recovered=await resilienceTryIndexCopy(key,V2_VERSION);
-        if(!recovered) throw new Error("Wrong password or corrupted vault");
-        indexObj=recovered.index;
-        openedFile=recovered.file;
-        openedHdr=recovered.hdr;
-        {
-          const src=state.resilience.recoveredFromCopy;
-          const label=typeof src==="number"?`current copy ${src}`:String(src);
-          toast(`Primary vault copy was damaged. Recovered from ${label}; Save to heal redundancy.`);
+        const indexCipher = await readSlice(file, V2_HEADER_SIZE, hdr.indexLen);
+        let indexObj, openedFile=file, openedHdr=hdr;
+        try{
+          indexObj = await v2DecryptIndex(key, hdr.indexIv, indexCipher);
+        } catch {
+          const recovered=await resilienceTryIndexCopy(key,V2_VERSION);
+          if(!recovered) throw new Error("Wrong password or corrupted vault");
+          indexObj=recovered.index;
+          openedFile=recovered.file;
+          openedHdr=recovered.hdr;
+          {
+            const src=state.resilience.recoveredFromCopy;
+            const label=typeof src==="number"?`current copy ${src}`:String(src);
+            toast(`Primary vault copy was damaged. Recovered from ${label}; Save to heal redundancy.`);
+          }
         }
+
+        state.mode = "v2";
+        state.v1Vault = null;
+
+        state.v2.fileRef = openedFile;
+        state.v2.formatVersion = V2_VERSION;
+        state.v2.kdfIter = openedHdr.kdfIter;
+        state.v2.kdfSalt = openedHdr.kdfSalt;
+        state.v2.cascadeCount = 1;
+        state.v2.cascadeSalts = null;
+        state.v2.vaultId = null;
+        state.v2.key = key;
+        state.v2.index = indexObj;
+        state.v2.indexLen = openedHdr.indexLen;
+        state.v2.dataStart = V2_HEADER_SIZE + openedHdr.indexLen;
+
+        state.v2.pendingRecords.clear();
+        state.v2.pendingText.clear();
+        revokeAllObjectUrls();
+
+        state.dirty = false;
+        state.currentFolderId = null;
+        state.selectedId = null;
+
+        // Ownership of these raw bytes transfers to privacyShieldAfterVaultUnlocked,
+        // which wraps them into a RAM-only envelope and immediately zeroes them.
+        return rawVaultKey;
+      }catch(e){
+        try{rawVaultKey.fill(0)}catch{}
+        throw e;
       }
-
-      state.mode = "v2";
-      state.v1Vault = null;
-
-      state.v2.fileRef = openedFile;
-      state.v2.formatVersion = V2_VERSION;
-      state.v2.kdfIter = openedHdr.kdfIter;
-      state.v2.kdfSalt = openedHdr.kdfSalt;
-      state.v2.cascadeCount = 1;
-      state.v2.cascadeSalts = null;
-      state.v2.vaultId = null;
-      state.v2.key = key;
-      state.v2.index = indexObj;
-      state.v2.indexLen = openedHdr.indexLen;
-      state.v2.dataStart = V2_HEADER_SIZE + openedHdr.indexLen;
-
-      state.v2.pendingRecords.clear();
-      state.v2.pendingText.clear();
-      revokeAllObjectUrls();
-
-      state.dirty = false;
-      state.currentFolderId = null;
-      state.selectedId = null;
-      return;
     }
 
     // V1 legacy
@@ -6111,6 +6470,7 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
     state.selectedId = null;
 
     toast("Legacy vault loaded (v1). Saving upgrades to v2.", false);
+    return null;
   }
 
   async function openV3VaultFileWithKey(file, hdr, key){
@@ -6321,8 +6681,11 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
 
   async function rekeyCurrentVaultToV3WithMaterial(material, onProgress){
     if (!state.unlocked) throw new Error("Unlock a vault first");
-    const {key:newKey, vaultId, salts, count, iter} = material || {};
-    if (!newKey || !vaultId || !Array.isArray(salts) || !count) throw new Error("Cascade key material is incomplete");
+    const {key:newKey, rawKey:newRawKey, vaultId, salts, count, iter} = material || {};
+    if (!newKey || !(newRawKey instanceof Uint8Array) || newRawKey.byteLength!==32 ||
+        !vaultId || !Array.isArray(salts) || !count){
+      throw new Error("Cascade key material is incomplete");
+    }
 
     const sourceItems = getItems().map(it=>{
       const copy = {...it};
@@ -6399,6 +6762,11 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
     state.dirty = true;
     state.currentFolderId = null;
     state.selectedId = null;
+
+    // Rekey changes the actual vault key, so replace the RAM-only session envelope
+    // with one for the new key before the old master-derived material is forgotten.
+    await privacyShieldRefreshVaultKeySession(newRawKey);
+
     revokeAllObjectUrls();
     render();
     return {count};
@@ -6407,30 +6775,38 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
   async function startNewV2Vault(password){
     const salt = crypto.getRandomValues(new Uint8Array(16));
     const iter = KDF_ITER_DEFAULT;
-    const key = await deriveKeyPBKDF2(password, salt, iter);
+    const material=await deriveKeyMaterialPBKDF2(password,salt,iter);
+    const key=material.key;
+    const rawVaultKey=material.raw;
 
-    state.mode = "v2";
-    state.v1Vault = null;
+    try{
+      state.mode = "v2";
+      state.v1Vault = null;
 
-    state.v2.fileRef = null;
-    state.v2.formatVersion = V2_VERSION;
-    state.v2.kdfIter = iter;
-    state.v2.kdfSalt = salt;
-    state.v2.cascadeCount = 1;
-    state.v2.cascadeSalts = null;
-    state.v2.vaultId = null;
-    state.v2.key = key;
-    state.v2.index = normalizeV2Index({ meta: { name:"Vault", created: Date.now(), updated: Date.now() }, items: [] });
-    state.v2.indexLen = 0;
-    state.v2.dataStart = 0;
+      state.v2.fileRef = null;
+      state.v2.formatVersion = V2_VERSION;
+      state.v2.kdfIter = iter;
+      state.v2.kdfSalt = salt;
+      state.v2.cascadeCount = 1;
+      state.v2.cascadeSalts = null;
+      state.v2.vaultId = null;
+      state.v2.key = key;
+      state.v2.index = normalizeV2Index({ meta: { name:"Vault", created: Date.now(), updated: Date.now() }, items: [] });
+      state.v2.indexLen = 0;
+      state.v2.dataStart = 0;
 
-    state.v2.pendingRecords.clear();
-    state.v2.pendingText.clear();
-    revokeAllObjectUrls();
+      state.v2.pendingRecords.clear();
+      state.v2.pendingText.clear();
+      revokeAllObjectUrls();
 
-    state.dirty = false;
-    state.currentFolderId = null;
-    state.selectedId = null;
+      state.dirty = false;
+      state.currentFolderId = null;
+      state.selectedId = null;
+      return rawVaultKey;
+    }catch(e){
+      try{rawVaultKey.fill(0)}catch{}
+      throw e;
+    }
   }
 
   function hardLogout(keepToast=true){
@@ -6451,6 +6827,7 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
     if (state.privacyShield.timer) try{ clearTimeout(state.privacyShield.timer); }catch{}
     state.privacyShield = {
       active:false, locked:false, guardKey:null, config:null,
+      sessionVaultEnvelope:null, bootstrapKey:null, bootstrapVaultEnvelope:null,
       hiddenAt:0, hiddenAtPerf:0, timer:null, snapshot:null, pendingReturnElapsed:0,
       busy:false, lastWorkspace:"files", adaptive:null
     };
@@ -6494,6 +6871,8 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
       toast("Nothing to save", true);
       return;
     }
+
+    const wasLegacyV1=state.mode==="v1";
 
     // V2/V3 edits are encrypted as soon as they are committed. This migration
     // catches any in-memory plaintext left by an older 2.1 code path before save.
@@ -6665,6 +7044,14 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
       return;
     }
 
+    // A legacy V1 save upgrades the live session to V2. Derive the identical raw
+    // PBKDF2 output once here so the new V2 key can participate in the same
+    // master-authorized RAM-only Privacy Shield session without asking again.
+    let legacyUpgradeRaw=null;
+    if(wasLegacyV1){
+      legacyUpgradeRaw=await deriveBitsPBKDF2(state.password,kdfSalt,kdfIter);
+    }
+
     // Keep working from the newly written encrypted base without retaining stale
     // plaintext edit buffers. Future saves can reuse unchanged encrypted records.
     state.mode="v2";
@@ -6693,6 +7080,15 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
     state.resilience.recoveredRecords=new Set();
     state.resilience.activeBaseBlob=baseBlob;
     state.resilience.openedFromPrevious=null;
+
+    if(legacyUpgradeRaw){
+      try{
+        await privacyShieldRefreshVaultKeySession(legacyUpgradeRaw);
+      }finally{
+        try{legacyUpgradeRaw.fill(0)}catch{}
+        legacyUpgradeRaw=null;
+      }
+    }
 
     render();
     if(window.VortexVaultUltra?.refreshActiveFeature)window.VortexVaultUltra.refreshActiveFeature();
@@ -7320,34 +7716,39 @@ const MAX_PENDING_BYTES = Math.floor(3 * 1024 * 1024 * 1024);
 
     closeOverlay("ovUnlock");
 
+    let rawVaultKey=null;
     try{
       state.password = pw;
 
       if (state.pendingOpenFile){
-        await openVaultFile(state.pendingOpenFile, pw);
+        rawVaultKey=await openVaultFile(state.pendingOpenFile, pw);
         state.pendingOpenFile = null;
         state.unlocked = true;
         toast("Vault unlocked");
       } else {
-        await startNewV2Vault(pw);
+        rawVaultKey=await startNewV2Vault(pw);
         state.unlocked = true;
         toast("New vault session created");
       }
 
-      // V2 only needs the derived non-extractable CryptoKey after unlock.
-      // Do not retain the user's master password string in application state.
+      // V2/V3 need only a non-extractable CryptoKey after the master boundary.
+      // The raw 32 bytes exist briefly so Privacy Shield can make its RAM-only
+      // master-authorized session envelope, then they are zeroed.
       if (state.mode === "v2") state.password = null;
 
       ui.pw.value = "";
       if (ui.pw2) ui.pw2.value = "";
       render();
-      privacyShieldAfterVaultUnlocked();
+      await privacyShieldAfterVaultUnlocked(rawVaultKey);
+      rawVaultKey=null;
     } catch (e){
       console.error(e);
       toast(e.message || "Unlock failed", true);
       ui.pw.value = "";
       if (ui.pw2) ui.pw2.value = "";
       hardLogout(false);
+    } finally {
+      try{if(rawVaultKey instanceof Uint8Array) rawVaultKey.fill(0)}catch{}
     }
   }
 
@@ -10901,17 +11302,67 @@ function debounce(fn, ms=250){
   .albumActiveBar .meta{color:#7e8caf;font-size:11px}
   .albumActiveBar .spacer{flex:1}
   .mediaGrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:9px}
-  .mediaTile{position:relative;aspect-ratio:1;border-radius:15px;overflow:hidden;border:1px solid rgba(255,255,255,.065);background:linear-gradient(145deg,#11182a,#080b14);cursor:pointer;color:inherit;padding:0;text-align:left;transition:transform .2s cubic-bezier(.2,.8,.2,1),box-shadow .2s,border-color .2s}
-  .mediaTile:hover{transform:translateY(-3px) scale(1.006);border-color:rgba(145,191,255,.18);box-shadow:0 20px 46px rgba(0,0,0,.26)}
-  .mediaTile:active{transform:scale(.99)}
-  .mediaTile img{width:100%;height:100%;object-fit:cover;display:block;transition:transform .35s cubic-bezier(.2,.8,.2,1)}
-  .mediaTile:hover img{transform:scale(1.035)}
-  .mediaTileShade{position:absolute;inset:45% 0 0;background:linear-gradient(transparent,rgba(2,4,8,.88))}
-  .mediaTileInfo{position:absolute;left:11px;right:11px;bottom:10px;z-index:2}
+  .mediaTile{
+    position:relative;aspect-ratio:1;border-radius:15px;overflow:hidden;
+    border:1px solid rgba(255,255,255,.065);
+    background:linear-gradient(145deg,#11182a,#080b14);
+    cursor:pointer;color:inherit;padding:0;text-align:left;
+    transform:translateZ(0);
+    transition:
+      transform .58s cubic-bezier(.16,1,.3,1),
+      box-shadow .62s cubic-bezier(.16,1,.3,1),
+      border-color .52s ease,
+      background .52s ease;
+    will-change:transform;
+  }
+  .mediaTile:hover{
+    transform:translateY(-2px) scale(1.0035);
+    border-color:rgba(145,191,255,.17);
+    box-shadow:0 18px 44px rgba(0,0,0,.22),0 0 0 1px rgba(112,181,255,.025);
+  }
+  .mediaTile:active{transform:translateY(-1px) scale(.995);transition-duration:.18s}
+  .mediaTile img{
+    width:100%;height:100%;object-fit:cover;display:block;
+    transform:scale(1.001);
+    transition:transform .82s cubic-bezier(.16,1,.3,1),filter .7s ease;
+    will-change:transform;
+  }
+  .mediaTile:hover img{transform:scale(1.022)}
+  .mediaTileShade{
+    position:absolute;inset:45% 0 0;
+    background:linear-gradient(transparent,rgba(2,4,8,.88));
+    opacity:.96;
+    transition:opacity .58s ease;
+  }
+  .mediaTile:hover .mediaTileShade{opacity:.9}
+  .mediaTileInfo{
+    position:absolute;left:11px;right:11px;bottom:10px;z-index:2;
+    transform:translate3d(0,0,0);
+    transition:transform .58s cubic-bezier(.16,1,.3,1);
+  }
+  .mediaTile:hover .mediaTileInfo{transform:translate3d(0,-1px,0)}
   .mediaTileName{font-size:11.5px;font-weight:730;color:#f0f4ff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-shadow:0 2px 10px rgba(0,0,0,.7)}
   .mediaTileMeta{margin-top:3px;font-size:9.5px;color:#b2bdd7}
-  .videoPlaceholder{position:absolute;inset:0;display:grid;place-items:center;background:radial-gradient(circle at 55% 40%,rgba(112,181,255,.11),transparent 50%),linear-gradient(145deg,#12192a,#080b13)}
-  .videoPlay{width:48px;height:48px;border-radius:50%;display:grid;place-items:center;background:rgba(4,8,15,.58);border:1px solid rgba(255,255,255,.12);color:#e5efff;backdrop-filter:blur(8px);box-shadow:0 12px 30px rgba(0,0,0,.25)}
+  .videoPlaceholder{
+    position:absolute;inset:0;display:grid;place-items:center;
+    background:radial-gradient(circle at 55% 40%,rgba(112,181,255,.11),transparent 50%),linear-gradient(145deg,#12192a,#080b13);
+    transform:scale(1.001);
+    transition:transform .82s cubic-bezier(.16,1,.3,1);
+    will-change:transform;
+  }
+  .mediaTile:hover .videoPlaceholder{transform:scale(1.018)}
+  .videoPlay{
+    width:48px;height:48px;border-radius:50%;display:grid;place-items:center;
+    background:rgba(4,8,15,.58);border:1px solid rgba(255,255,255,.12);color:#e5efff;
+    backdrop-filter:blur(8px);box-shadow:0 12px 30px rgba(0,0,0,.25);
+    transition:transform .58s cubic-bezier(.16,1,.3,1),background .58s ease,border-color .58s ease,box-shadow .58s ease;
+  }
+  .mediaTile:hover .videoPlay{
+    transform:scale(1.035);
+    background:rgba(8,13,23,.66);
+    border-color:rgba(166,207,255,.18);
+    box-shadow:0 15px 34px rgba(0,0,0,.27);
+  }
   .videoPlay svg{width:21px;height:21px;margin-left:2px}
   .emptyFeature{padding:58px 18px;text-align:center;border:1px dashed rgba(255,255,255,.08);border-radius:20px;color:#7784a6}
   .emptyFeature h3{margin:0;color:#dce5fa;font-size:16px}
@@ -11175,6 +11626,8 @@ function debounce(fn, ms=250){
     touch-action:pan-y pinch-zoom;
     overscroll-behavior:contain;
     cursor:grab;
+    user-select:none;
+    -webkit-user-select:none;
   }
   .mediaStage.vvSwiping{cursor:grabbing}
   .mediaSwipeFrame{
@@ -11187,10 +11640,14 @@ function debounce(fn, ms=250){
     transform:translate3d(0,0,0);
     opacity:1;
     will-change:transform,opacity;
-    transition:transform .22s cubic-bezier(.2,.82,.2,1),opacity .18s ease;
+    backface-visibility:hidden;
+    transition:
+      transform .42s cubic-bezier(.16,1,.3,1),
+      opacity .34s cubic-bezier(.16,1,.3,1);
   }
-  .mediaSwipeFrame.vvEnterNext{transform:translate3d(10%,0,0);opacity:.18}
-  .mediaSwipeFrame.vvEnterPrev{transform:translate3d(-10%,0,0);opacity:.18}
+  .mediaSwipeFrame.vvEnterNext{transform:translate3d(7%,0,0) scale(.993);opacity:.12}
+  .mediaSwipeFrame.vvEnterPrev{transform:translate3d(-7%,0,0) scale(.993);opacity:.12}
+  .mediaSwipeFrame img,.mediaSwipeFrame video{-webkit-user-drag:none}
   .mediaStage img,.mediaStage video{
     display:block;
     width:auto;
@@ -12227,8 +12684,8 @@ function debounce(fn, ms=250){
         if(onStep) await onStep(i+1,count);
         await new Promise(r=>setTimeout(r,0));
       }
-      const key=await cascadeFinalizeKey(chain,vaultId,count);
-      return {key,vaultId,salts,count,iter};
+      const material=await cascadeFinalizeKeyMaterial(chain,vaultId,count);
+      return {key:material.key,rawKey:material.raw,vaultId,salts,count,iter};
     }finally{try{chain.fill(0)}catch{}}
   }
 
@@ -12265,9 +12722,10 @@ function debounce(fn, ms=250){
   async function createUltraVault(){
     const count=Number(q("createCascadeRange").value||1);
     q("createUltraGo").disabled=true;
+    let material=null;
     try{
       showCryptoProgress("Creating Cascade Lock",`Preparing ${count} ordered passphrase ${count===1?"step":"steps"}…`,2);
-      const material=await deriveMaterialFromComposer("create",count,async(step,total)=>{
+      material=await deriveMaterialFromComposer("create",count,async(step,total)=>{
         updateCryptoProgress("Deriving vault key",`Passphrase ${step} of ${total} securely folded into the cascade.`,Math.round((step/total)*82));
       });
       updateCryptoProgress("Initializing encrypted container","Creating the authenticated vault index…",92);
@@ -12280,11 +12738,16 @@ function debounce(fn, ms=250){
       refreshMediaCount();
       if(window.VortexVaultSecureWorkspace) window.VortexVaultSecureWorkspace.setWorkspace("files");
       toast(count===1?"New vault created":"Cascade-protected vault created");
-      privacyShieldAfterVaultUnlocked();
+      await privacyShieldAfterVaultUnlocked(material.rawKey);
+      material.rawKey=null;
     }catch(e){
+      if(state.unlocked) hardLogout(false);
       closeCryptoProgress();
       toast(e.message||"Could not create vault",true);
-    }finally{q("createUltraGo").disabled=false}
+    }finally{
+      try{if(material?.rawKey instanceof Uint8Array) material.rawKey.fill(0)}catch{}
+      q("createUltraGo").disabled=false;
+    }
   }
 
   function updateUnlockUi(){
@@ -12327,6 +12790,7 @@ function debounce(fn, ms=250){
     if(!pw){toast("Passphrase required",true);return}
     s.busy=true;
     q("cascadeUnlockGo").disabled=true;
+    let rawVaultKey=null;
     try{
       if(!s.chain) s.chain=await initCascadeChain(s.hdr.vaultId,s.hdr.cascadeCount);
       q("cascadeUnlockPassword").value="";
@@ -12341,7 +12805,9 @@ function debounce(fn, ms=250){
       }
 
       showCryptoProgress("Authenticating vault","All passphrase steps completed. Verifying AES-GCM authentication…",92);
-      const key=await cascadeFinalizeKey(s.chain,s.hdr.vaultId,s.hdr.cascadeCount);
+      const material=await cascadeFinalizeKeyMaterial(s.chain,s.hdr.vaultId,s.hdr.cascadeCount);
+      const key=material.key;
+      rawVaultKey=material.raw;
       try{s.chain.fill(0)}catch{}
       s.chain=null;
       await openV3VaultFileWithKey(s.file,s.hdr,key);
@@ -12355,14 +12821,21 @@ function debounce(fn, ms=250){
       refreshMediaCount();
       if(window.VortexVaultSecureWorkspace) window.VortexVaultSecureWorkspace.setWorkspace("files");
       toast("Cascade Lock verified · vault unlocked");
-      privacyShieldAfterVaultUnlocked();
+      await privacyShieldAfterVaultUnlocked(rawVaultKey);
+      rawVaultKey=null;
     }catch(e){
       closeCryptoProgress();
       if(s.chain){try{s.chain.fill(0)}catch{}}
       s.chain=null;s.index=0;
-      updateUnlockUi();
+      if(state.unlocked){
+        hardLogout(false);
+        U.unlockSession=null;
+      }else{
+        updateUnlockUi();
+      }
       toast(e.message||"Unlock failed",true);
     }finally{
+      try{if(rawVaultKey instanceof Uint8Array) rawVaultKey.fill(0)}catch{}
       s.busy=false;
       q("cascadeUnlockGo").disabled=false;
     }
@@ -12472,7 +12945,7 @@ function debounce(fn, ms=250){
     privacyCard.style.gridColumn="1 / -1";
     const psCfg=privacyShieldConfig();
     const psStatus=window.VortexVaultPrivacyShield?.status?.()||{configured:false,active:false,locked:false};
-    privacyCard.append(make("h3","","Privacy Shield"),make("p","","Optional quick session protection. Once configured and saved in the vault, Privacy Shield automatically arms after every successful full vault unlock. Vortex blacks out immediately when backgrounded, then uses a bounded adaptive delay—about 30 seconds to at most 10 minutes—based on encrypted local activity and return-pattern statistics before sealing decrypted session state in memory."));
+    privacyCard.append(make("h3","","Privacy Shield"),make("p","","Optional quick session protection. Once configured and saved in the vault, Privacy Shield automatically arms after every successful full vault unlock. Vortex blacks out immediately when backgrounded, then seals the decrypted session in memory after the auto-lock delay you choose below."));
     const psSection=make("div","vv22SettingSection");
     const psRow=make("div","vv22SettingRow");
     const psTx=make("div","");
@@ -12490,7 +12963,47 @@ function debounce(fn, ms=250){
     }else{
       const enable=make("button","btn primary compact","Enable Privacy Shield");enable.type="button";enable.onclick=()=>window.VortexVaultPrivacyShield.configure();psActs.appendChild(enable);
     }
-    psRow.append(psTx,psActs);psSection.appendChild(psRow);privacyCard.appendChild(psSection);
+    psRow.append(psTx,psActs);psSection.appendChild(psRow);
+
+    const timeoutRow=make("div","vv22SettingRow");
+    const timeoutTx=make("div","");
+    const timeoutMs=Number(psStatus.timeoutMs||window.VortexVaultPrivacyShield?.timeoutMs?.()||5*60*1000);
+    timeoutTx.append(
+      make("div","h","Auto-lock delay"),
+      make("div","s",psCfg?.enabled
+        ? "After Vortex is backgrounded or loses focus, the screen hides immediately and the cryptographic session lock follows after this delay."
+        : "Choose the delay Privacy Shield will use when enabled. The default is 5 minutes.")
+    );
+    const timeoutSel=document.createElement("select");
+    timeoutSel.className="vv22Select vvTimeoutSelect";
+    const timeoutChoices=[
+      [5*1000,"5 seconds"],
+      [30*1000,"30 seconds"],
+      [60*1000,"1 minute"],
+      [3*60*1000,"3 minutes"],
+      [5*60*1000,"5 minutes"],
+      [10*60*1000,"10 minutes"]
+    ];
+    for(const [value,label] of timeoutChoices){
+      const option=document.createElement("option");
+      option.value=String(value);
+      option.textContent=label;
+      timeoutSel.appendChild(option);
+    }
+    timeoutSel.value=String(timeoutMs);
+    timeoutSel.onchange=()=>{
+      try{
+        const chosen=window.VortexVaultPrivacyShield.setTimeoutMs(Number(timeoutSel.value));
+        const label=window.VortexVaultPrivacyShield.timeoutLabel(chosen);
+        toast(`Privacy Shield auto-lock set to ${label} · Save to commit`);
+      }catch(e){
+        toast(e.message||"Could not change auto-lock delay",true);
+        timeoutSel.value=String(window.VortexVaultPrivacyShield.timeoutMs());
+      }
+    };
+    timeoutRow.append(timeoutTx,timeoutSel);
+    psSection.appendChild(timeoutRow);
+    privacyCard.appendChild(psSection);
 
     grid.append(main,side,resilienceCard,privacyCard);inner.append(head,grid);settingsHub.append(inner);
   }
@@ -12510,9 +13023,10 @@ function debounce(fn, ms=250){
   async function applyRekey(){
     const count=U.rekeyCount;
     q("rekeyUltraGo").disabled=true;
+    let material=null;
     try{
       showCryptoProgress("Building new Cascade Lock",`Deriving ${count} ordered protection ${count===1?"step":"steps"}…`,1);
-      const material=await deriveMaterialFromComposer("rekey",count,async(step,total)=>{
+      material=await deriveMaterialFromComposer("rekey",count,async(step,total)=>{
         updateCryptoProgress("Deriving new vault key",`Passphrase ${step} of ${total} securely folded into the new cascade.`,Math.round((step/total)*45));
       });
       updateCryptoProgress("Re-encrypting vault","Migrating authenticated records to the new key…",50);
@@ -12527,7 +13041,10 @@ function debounce(fn, ms=250){
       toast(`Cascade Lock changed to ${count} ${count===1?"passphrase":"passphrases"} · save the vault to commit`);
     }catch(e){
       closeCryptoProgress();toast(e.message||"Could not change vault protection",true);
-    }finally{q("rekeyUltraGo").disabled=false}
+    }finally{
+      try{if(material?.rawKey instanceof Uint8Array) material.rawKey.fill(0)}catch{}
+      q("rekeyUltraGo").disabled=false;
+    }
   }
 
   /* ---------- Library ---------- */
@@ -12683,7 +13200,7 @@ function debounce(fn, ms=250){
     const frame=mediaSwipeFrame();
     if(frame){
       frame.style.transition=animateBack
-        ?"transform .2s cubic-bezier(.2,.82,.2,1), opacity .16s ease"
+        ?"transform .34s cubic-bezier(.16,1,.3,1), opacity .28s cubic-bezier(.16,1,.3,1)"
         :"";
       frame.style.transform="";
       frame.style.opacity="";
@@ -12739,11 +13256,13 @@ function debounce(fn, ms=250){
 
     e.preventDefault();
     const width=Math.max(1,stage.clientWidth);
-    const drag=dx/(1+(Math.abs(dx)/(width*1.65)));
+    // Track the pointer almost 1:1 so touch and mouse drags feel physically
+    // connected to the media rather than rubber-banded behind the gesture.
+    const drag=dx*0.965;
     const distance=Math.min(1,Math.abs(drag)/width);
     frame.style.transition="none";
-    frame.style.transform=`translate3d(${drag}px,0,0) scale(${1-(distance*0.018)})`;
-    frame.style.opacity=String(1-(distance*0.24));
+    frame.style.transform=`translate3d(${drag}px,0,0) scale(${1-(distance*0.008)})`;
+    frame.style.opacity=String(1-(distance*0.10));
   }
 
   function mediaSwipePointerEnd(e,cancelled=false){
@@ -12754,13 +13273,14 @@ function debounce(fn, ms=250){
     const dt=Math.max(1,performance.now()-mediaSwipe.startedAt);
     const velocity=dx/dt;
     const width=Math.max(1,stage?.clientWidth||window.innerWidth||1);
-    const threshold=Math.min(125,Math.max(52,width*0.14));
+    const threshold=Math.min(118,Math.max(46,width*0.115));
     const commit=!cancelled && mediaSwipe.dragging &&
-      (Math.abs(dx)>=threshold || (Math.abs(velocity)>=0.55 && Math.abs(dx)>=28));
+      (Math.abs(dx)>=threshold || (Math.abs(velocity)>=0.42 && Math.abs(dx)>=24));
 
     try{if(stage?.hasPointerCapture(e.pointerId))stage.releasePointerCapture(e.pointerId)}catch{}
 
     if(!commit || !frame || !stage){
+      if(mediaSwipe.dragging) mediaSwipe.suppressClickUntil=Date.now()+280;
       resetMediaSwipe(!!mediaSwipe.dragging);
       return;
     }
@@ -12772,11 +13292,11 @@ function debounce(fn, ms=250){
     mediaSwipe.pointerId=null;
     stage.classList.remove("vvSwiping");
 
-    const exitX=(direction>0?-1:1)*Math.max(width*0.46,240);
-    frame.style.transition="transform .17s cubic-bezier(.32,.72,.25,1), opacity .15s ease";
-    frame.style.transform=`translate3d(${exitX}px,0,0) scale(.985)`;
+    const exitX=(direction>0?-1:1)*Math.max(width*0.50,250);
+    frame.style.transition="transform .30s cubic-bezier(.22,.72,.18,1), opacity .26s cubic-bezier(.22,.72,.18,1)";
+    frame.style.transform=`translate3d(${exitX}px,0,0) scale(.99)`;
     frame.style.opacity="0";
-    setTimeout(()=>mediaMove(direction,true),155);
+    setTimeout(()=>mediaMove(direction,true),245);
   }
 
   function initMediaSwipe(){
